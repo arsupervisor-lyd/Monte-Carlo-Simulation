@@ -14,7 +14,13 @@ Cara pakai
 ----------
   1. Install sekali     : pip install numpy pandas streamlit plotly
   2. Aplikasi + grafik  : streamlit run simulasi_dca_btc.py
-  3. Tabel di terminal  : python simulasi_dca_btc.py   (cukup numpy + pandas)
+  3. Tabel di terminal  : python simulasi_dca_btc.py          (cukup numpy + pandas)
+                          python simulasi_dca_btc.py --live   (pakai data real-time)
+
+Data real-time (harga BTC, kurs USD/IDR, volatilitas, pelemahan rupiah) diambil
+dari API publik tanpa kunci. Di aplikasi, simulasi baru berjalan setelah tombol
+"Jalankan simulasi" ditekan. Kalau internet atau API gagal, angka bawaan di kelas
+`Parameter` yang dipakai.
 
 Ubah angka default di kelas `Parameter` di bawah, atau geser slider di
 aplikasi. Semua skenario memakai undian acak yang sama, jadi perbedaan
@@ -26,8 +32,12 @@ aritmetika dari asumsi yang dimasukkan.
 
 from __future__ import annotations
 
+import json
+import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -120,6 +130,226 @@ def nama_bulan(i: int, mulai: date | None = None) -> str:
     mulai = mulai or date.today()
     tahun, bulan = divmod(mulai.month - 1 + i, 12)
     return f"{NAMA_BULAN[bulan]} {mulai.year + tahun}"
+
+
+# =============================================================================
+#  DATA REAL-TIME  (API publik, tanpa kunci; hanya pustaka standar + numpy)
+# =============================================================================
+WIB = timezone(timedelta(hours=7))
+TIMEOUT_DETIK = 8
+JENDELA_BTC_HARI = 365       # volatilitas BTC dihitung dari setahun terakhir
+JENDELA_KURS_TAHUN = 10      # pelemahan dan volatilitas kurs dari 10 tahun terakhir
+_DETIK_TAHUN = 365.25 * 86400
+
+
+@dataclass(frozen=True)
+class DataPasar:
+    """Hasil satu kali pengambilan data. Isian yang gagal diambil bernilai None."""
+    waktu: datetime                          # kapan data diambil (UTC)
+    btc_usd: float | None = None             # harga BTC sekarang
+    perubahan_btc_1th: float | None = None   # perubahan harga BTC setahun terakhir
+    vol_btc: float | None = None             # volatilitas tahunan BTC (realisasi)
+    kurs: float | None = None                # Rp per USD sekarang
+    pelemahan_rupiah: float | None = None    # pelemahan rupiah per tahun (realisasi)
+    vol_kurs: float | None = None            # volatilitas tahunan kurs (realisasi)
+    sumber_btc: str = ""
+    sumber_kurs: str = ""
+    catatan: tuple = ()                      # pesan untuk pengguna bila ada yang gagal
+
+
+def _ambil_json(url: str):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "simulasi-dca-btc/1.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT_DETIK) as resp:
+        return json.load(resp)
+
+
+def statistik_seri(seri) -> tuple[float | None, float | None]:
+    """(pertumbuhan per tahun, volatilitas per tahun) dari [(detik_epoch, harga), ...].
+
+    Selang waktu antar-titik dihitung apa adanya, jadi data harian, mingguan,
+    atau campuran sama-sama benar. None bila datanya terlalu sedikit.
+    """
+    if not seri:
+        return None, None
+    t = np.array([s[0] for s in seri], dtype=float)
+    h = np.array([s[1] for s in seri], dtype=float)
+    ok = np.isfinite(t) & np.isfinite(h) & (h > 0)
+    t, h = t[ok], h[ok]
+    t, idx = np.unique(t, return_index=True)       # urut naik, buang waktu kembar
+    h = h[idx]
+    if len(t) < 21:
+        return None, None
+    dt = np.diff(t) / _DETIK_TAHUN
+    r = np.diff(np.log(h))
+    mu = r.sum() / dt.sum()                        # drift log per tahun
+    vol = np.sqrt(((r - mu * dt) ** 2).sum() / dt.sum())
+    return float(np.expm1(mu)), float(vol)
+
+
+# --- Harga BTC: tiap sumber mengembalikan [(detik_epoch, harga_usd), ...] harian.
+#     Titik terakhir = harga sekarang.
+def _btc_kraken():
+    j = _ambil_json("https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440")
+    if j.get("error"):
+        raise ValueError(j["error"])
+    hasil = j["result"]
+    kunci = next(k for k in hasil if k != "last")
+    return [(float(c[0]), float(c[4])) for c in hasil[kunci]]
+
+
+def _btc_coingecko():
+    j = _ambil_json("https://api.coingecko.com/api/v3/coins/bitcoin/market_chart"
+                    f"?vs_currency=usd&days={JENDELA_BTC_HARI}&interval=daily")
+    return [(ms / 1000, float(h)) for ms, h in j["prices"]]
+
+
+def _btc_binance():
+    j = _ambil_json("https://api.binance.com/api/v3/klines"
+                    f"?symbol=BTCUSDT&interval=1d&limit={JENDELA_BTC_HARI}")
+    return [(c[0] / 1000, float(c[4])) for c in j]
+
+
+SUMBER_BTC = (("Kraken", _btc_kraken), ("CoinGecko", _btc_coingecko),
+              ("Binance", _btc_binance))
+
+
+# --- Kurs USD/IDR.
+def _wajar(kurs: float) -> float:
+    if not 1_000 <= kurs <= 200_000:
+        raise ValueError(f"kurs tidak wajar: {kurs}")
+    return float(kurs)
+
+
+def _kurs_er_api():
+    return _wajar(_ambil_json("https://open.er-api.com/v6/latest/USD")["rates"]["IDR"])
+
+
+def _kurs_frankfurter_terbaru():
+    for dasar in ("https://api.frankfurter.dev/v1", "https://api.frankfurter.app"):
+        try:
+            j = _ambil_json(f"{dasar}/latest?base=USD&symbols=IDR")
+            return _wajar(j["rates"]["IDR"])
+        except Exception:
+            continue
+    raise ConnectionError("frankfurter tidak terjangkau")
+
+
+def _riwayat_kurs():
+    """Kurs harian/mingguan 10 tahun terakhir dari data referensi Bank Sentral Eropa."""
+    akhir = date.today()
+    awal = akhir.replace(year=akhir.year - JENDELA_KURS_TAHUN, day=min(akhir.day, 28))
+    for dasar in ("https://api.frankfurter.dev/v1", "https://api.frankfurter.app"):
+        try:
+            j = _ambil_json(f"{dasar}/{awal}..{akhir}?base=USD&symbols=IDR")
+            return [(datetime.fromisoformat(tgl).replace(tzinfo=timezone.utc).timestamp(),
+                     float(v["IDR"])) for tgl, v in j["rates"].items()]
+        except Exception:
+            continue
+    raise ConnectionError("frankfurter tidak terjangkau")
+
+
+SUMBER_KURS = (("open.er-api.com", _kurs_er_api),
+               ("Frankfurter (BCE)", _kurs_frankfurter_terbaru))
+
+
+def _coba(sumber):
+    """Coba sumber satu per satu. Kembalikan (nama, hasil, None) atau (None, None, galat)."""
+    galat = []
+    for nama, f in sumber:
+        try:
+            return nama, f(), None
+        except Exception as e:
+            galat.append(f"{nama} ({type(e).__name__})")
+    return None, None, ", ".join(galat)
+
+
+def ambil_data_pasar() -> DataPasar:
+    """Ambil harga BTC, kurs, dan statistik historisnya. Tidak pernah melempar galat:
+    yang gagal diambil dibiarkan None dan dicatat di `catatan`."""
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_btc = ex.submit(_coba, SUMBER_BTC)
+        f_kurs = ex.submit(_coba, SUMBER_KURS)
+        f_riw = ex.submit(_coba, (("Frankfurter (BCE)", _riwayat_kurs),))
+        n_btc, seri_btc, g_btc = f_btc.result()
+        n_kurs, kurs, g_kurs = f_kurs.result()
+        n_riw, seri_kurs, g_riw = f_riw.result()
+
+    catatan = []
+    d = {"waktu": datetime.now(timezone.utc)}
+
+    if seri_btc:
+        seri_btc = sorted(seri_btc)
+        batas = seri_btc[-1][0] - JENDELA_BTC_HARI * 86400
+        seri_btc = [s for s in seri_btc if s[0] >= batas]
+        d["btc_usd"] = seri_btc[-1][1]
+        d["sumber_btc"] = n_btc
+        _, vol = statistik_seri(seri_btc)
+        d["vol_btc"] = vol
+        if seri_btc[-1][0] - seri_btc[0][0] > 300 * 86400:
+            d["perubahan_btc_1th"] = seri_btc[-1][1] / seri_btc[0][1] - 1
+        if vol is None:
+            catatan.append("Data harga BTC terlalu sedikit untuk menghitung volatilitas.")
+    else:
+        catatan.append(f"Harga BTC gagal diambil: {g_btc}. Volatilitas BTC memakai angka bawaan.")
+
+    if kurs is None and seri_kurs:                 # kurs terbaru gagal, pakai titik terakhir riwayat
+        kurs, n_kurs = _wajar(sorted(seri_kurs)[-1][1]), n_riw
+    if kurs is not None:
+        d["kurs"], d["sumber_kurs"] = kurs, n_kurs
+    else:
+        catatan.append(f"Kurs USD/IDR gagal diambil: {g_kurs}. Kurs awal memakai angka bawaan.")
+
+    if seri_kurs:
+        pel, vol_k = statistik_seri(seri_kurs)
+        d["pelemahan_rupiah"], d["vol_kurs"] = pel, vol_k
+    else:
+        catatan.append(f"Riwayat kurs gagal diambil: {g_riw}. "
+                       "Pelemahan dan volatilitas kurs memakai angka bawaan.")
+
+    return DataPasar(catatan=tuple(catatan), **d)
+
+
+def terapkan_data(p: Parameter, d: DataPasar) -> Parameter:
+    """Ganti parameter yang punya data real-time. Nilai dibulatkan dan dibatasi supaya
+    cocok dengan rentang slider di aplikasi."""
+    ubah = {}
+    if d.kurs is not None:
+        ubah["kurs_awal"] = float(np.clip(round(d.kurs), 1_000, 200_000))
+    if d.vol_btc is not None:
+        ubah["volatilitas_btc"] = float(np.clip(round(d.vol_btc, 2), 0.0, 1.2))
+    if d.pelemahan_rupiah is not None:
+        ubah["pelemahan_rupiah"] = float(np.clip(round(d.pelemahan_rupiah, 3), -0.05, 0.15))
+    if d.vol_kurs is not None:
+        ubah["volatilitas_kurs"] = float(np.clip(round(d.vol_kurs * 200) / 200, 0.0, 0.40))
+    return replace(p, **ubah)
+
+
+def waktu_wib(w: datetime) -> str:
+    w = w.astimezone(WIB)
+    return f"{w.day} {NAMA_BULAN[w.month - 1]} {w.year} {w:%H:%M} WIB"
+
+
+def usd(x: float) -> str:
+    return "US$ " + _id(f"{x:,.0f}")
+
+
+def ringkasan_data(d: DataPasar) -> list[str]:
+    """Baris teks ringkas untuk mode terminal."""
+    baris = [f"Data real-time, diambil {waktu_wib(d.waktu)}"]
+    if d.btc_usd is not None:
+        ubah = (f", {persen(d.perubahan_btc_1th)} dalam setahun"
+                if d.perubahan_btc_1th is not None else "")
+        baris.append(f"  Harga BTC        : {usd(d.btc_usd)}{ubah} ({d.sumber_btc})")
+    if d.vol_btc is not None:
+        baris.append(f"  Volatilitas BTC  : {persen(d.vol_btc)}/th (realisasi {JENDELA_BTC_HARI} hari)")
+    if d.kurs is not None:
+        baris.append(f"  Kurs USD/IDR     : Rp {_id(f'{d.kurs:,.0f}')} ({d.sumber_kurs})")
+    if d.pelemahan_rupiah is not None:
+        baris.append(f"  Pelemahan rupiah : {persen(d.pelemahan_rupiah)}/th, "
+                     f"volatilitas {persen(d.vol_kurs)}/th (realisasi {JENDELA_KURS_TAHUN} tahun)")
+    baris += [f"  ! {c}" for c in d.catatan]
+    return baris
 
 
 # =============================================================================
@@ -301,7 +531,12 @@ def cagr_efektif_permanen(p: Parameter, cagr: float) -> float:
 # =============================================================================
 #  MODE TERMINAL:  python simulasi_dca_btc.py
 # =============================================================================
-def cli(p: Parameter = Parameter()) -> None:
+def cli(p: Parameter = Parameter(), live: bool = False) -> None:
+    if live:
+        print("Mengambil data real-time ...")
+        dp = ambil_data_pasar()
+        print("\n".join(ringkasan_data(dp)))
+        p = terapkan_data(p, dp)
     h = jalankan(p)
     r = h["ringkasan"]
     jadwal = h["jadwal_jackpot"]
@@ -347,8 +582,51 @@ def app() -> None:
     import streamlit as st
 
     st.set_page_config(page_title="Simulasi DCA Bitcoin", layout="wide")
+    st.title("Simulasi DCA Bitcoin")
     d = Parameter()
     sb = st.sidebar
+
+    # --- Data real-time ------------------------------------------------------
+    # Nilai slider yang punya data pasar disimpan di session_state (kunci vol, k0,
+    # kp, kv). Mengisinya harus terjadi SEBELUM slider dibuat, jadi blok ini ada di
+    # paling atas. Setelah itu pengguna bebas mengubah slider; angka real-time
+    # baru menimpanya lagi hanya saat tombol "Perbarui" ditekan.
+    @st.cache_data(ttl=120, show_spinner=False)
+    def data_pasar() -> DataPasar:
+        return ambil_data_pasar()
+
+    def isi_dari_data(dp: DataPasar) -> None:
+        q = terapkan_data(d, dp)
+        st.session_state.update(
+            vol=int(round(q.volatilitas_btc * 100)), k0=int(q.kurs_awal),
+            kp=round(q.pelemahan_rupiah * 100, 1), kv=round(q.volatilitas_kurs * 100, 1))
+
+    sb.header("Data real-time")
+    segarkan = sb.button("Perbarui data real-time",
+                         help="Ambil ulang harga BTC dan kurs USD/IDR, lalu isi ulang "
+                              "kurs awal, volatilitas, dan pelemahan rupiah.")
+    if segarkan or "data_pasar" not in st.session_state:
+        if segarkan:
+            data_pasar.clear()
+        with st.spinner("Mengambil harga BTC dan kurs USD/IDR ..."):
+            st.session_state["data_pasar"] = data_pasar()
+        isi_dari_data(st.session_state["data_pasar"])
+    dp: DataPasar = st.session_state["data_pasar"]
+    for kunci, nilai in (("vol", int(round(d.volatilitas_btc * 100))),
+                         ("k0", int(d.kurs_awal)),
+                         ("kp", round(d.pelemahan_rupiah * 100, 1)),
+                         ("kv", round(d.volatilitas_kurs * 100, 1))):
+        st.session_state.setdefault(kunci, nilai)   # angka bawaan bila data gagal diambil
+
+    if dp.kurs is None and dp.btc_usd is None:
+        sb.error("Data real-time tidak terjangkau. Memakai angka bawaan.")
+    else:
+        sb.caption(f"Diambil {waktu_wib(dp.waktu)}. Kurs awal, volatilitas BTC, "
+                   "pelemahan rupiah, dan volatilitas kurs terisi dari data ini; "
+                   "boleh diubah.")
+    for c in dp.catatan:
+        sb.warning(c)
+
     sb.header("Parameter")
 
     with sb.expander("Setoran", expanded=True):
@@ -367,8 +645,8 @@ def app() -> None:
             ", ".join(f"{g * 100:g}" for g in d.cagr_list),
             help="Pisahkan dengan koma; desimal pakai titik, misalnya 10, 12.5, 20. "
                  "Ini pertumbuhan harga BTC dalam USD.")
-        vol = st.slider("Volatilitas BTC per tahun (%)", 0, 120,
-                        int(round(d.volatilitas_btc * 100)))
+        vol = st.slider("Volatilitas BTC per tahun (%)", 0, 120, key="vol",
+                        help="Terisi dari volatilitas realisasi 365 hari terakhir.")
 
     with sb.expander("Jackpot"):
         jk = st.slider("Kenaikan per jackpot (%)", 0, 500,
@@ -386,12 +664,13 @@ def app() -> None:
 
     with sb.expander("Kurs USD/IDR"):
         k0 = st.number_input("Kurs awal (Rp per USD)", min_value=1_000,
-                             max_value=200_000, value=int(d.kurs_awal), step=50)
-        kp = st.slider("Pelemahan rupiah per tahun (%)", -5.0, 15.0,
-                       d.pelemahan_rupiah * 100, step=0.1,
-                       help="Negatif berarti rupiah menguat.")
-        kv = st.slider("Volatilitas kurs per tahun (%)", 0.0, 40.0,
-                       d.volatilitas_kurs * 100, step=0.5)
+                             max_value=200_000, step=50, key="k0",
+                             help="Terisi dari kurs USD/IDR terbaru.")
+        kp = st.slider("Pelemahan rupiah per tahun (%)", -5.0, 15.0, step=0.1, key="kp",
+                       help="Negatif berarti rupiah menguat. Terisi dari rata-rata "
+                            "10 tahun terakhir.")
+        kv = st.slider("Volatilitas kurs per tahun (%)", 0.0, 40.0, step=0.5, key="kv",
+                       help="Terisi dari volatilitas realisasi 10 tahun terakhir.")
 
     with sb.expander("Lainnya"):
         inf = st.slider("Inflasi per tahun (%)", 0.0, 20.0, d.inflasi * 100, step=0.5)
@@ -436,6 +715,41 @@ def app() -> None:
     def hitung(param: Parameter) -> dict:
         return jalankan(param)
 
+    # --- Data pasar saat ini -------------------------------------------------
+    m = st.columns(4)
+    m[0].metric("Harga BTC",
+                usd(dp.btc_usd) if dp.btc_usd is not None else "-",
+                delta=(persen(dp.perubahan_btc_1th).replace("%", "% setahun")
+                       if dp.perubahan_btc_1th is not None else None),
+                help=f"Sumber: {dp.sumber_btc}." if dp.sumber_btc else None)
+    m[1].metric("Kurs USD/IDR",
+                "Rp " + _id(f"{dp.kurs:,.0f}") if dp.kurs is not None else "-",
+                help=f"Sumber: {dp.sumber_kurs}." if dp.sumber_kurs else None)
+    if dp.btc_usd is not None and dp.kurs is not None:
+        harga_rp = dp.btc_usd * dp.kurs
+        m[2].metric("Harga BTC dalam rupiah", rupiah(harga_rp))
+        m[3].metric("Setoran bulan ini setara", _id(f"{p.setoran_bulanan / harga_rp:.6f}") + " BTC")
+    else:
+        m[2].metric("Harga BTC dalam rupiah", "-")
+        m[3].metric("Setoran bulan ini setara", "-")
+
+    # --- Tombol jalankan -----------------------------------------------------
+    # Simulasi tidak jalan sendiri tiap slider digeser. Parameter yang dipakai
+    # disimpan saat tombol ditekan, jadi hasilnya tetap tampil walau slider
+    # atau pilihan grafik di bawah diubah.
+    if st.button("Jalankan simulasi", type="primary"):
+        st.session_state["p_jalan"] = p
+    p_jalan = st.session_state.get("p_jalan")
+    if p_jalan is None:
+        st.info("Atur parameter di sidebar, lalu tekan **Jalankan simulasi**. "
+                "Kurs awal dan volatilitas sudah terisi dari data real-time.")
+        st.stop()
+    if p_jalan != p:
+        st.warning("Parameter sudah berubah sejak simulasi terakhir. "
+                   "Hasil di bawah masih memakai parameter lama; "
+                   "tekan **Jalankan simulasi** untuk memperbaruinya.")
+    p = p_jalan
+
     h = hitung(p)
     r = h["ringkasan"]
     awal = date.today().year
@@ -450,13 +764,14 @@ def app() -> None:
         except Exception:
             st.plotly_chart(fig, width="stretch")
 
-    # --- Judul & ringkasan ---------------------------------------------------
-    st.title("Simulasi DCA Bitcoin")
+    # --- Ringkasan -----------------------------------------------------------
     jadwal = h["jadwal_jackpot"]
     teks_jp = (", ".join(nama_bulan(a) for a in jadwal) if jadwal
                else "tidak ada yang selesai di dalam horizon")
     st.caption(f"{rupiah(p.setoran_bulanan)}/bulan selama {p.lama_setor_tahun} tahun, "
                f"horizon {p.horizon_tahun} tahun, {_id(f'{p.jumlah_jalur:,}')} jalur. "
+               f"Kurs awal Rp {_id(f'{p.kurs_awal:,.0f}')}, volatilitas BTC "
+               f"{persen(p.volatilitas_btc, 0)}. "
                f"Jackpot +{persen(p.jackpot_kenaikan, 0)}: {teks_jp}.")
 
     g_pilih = st.selectbox("CAGR untuk ringkasan, rentang, dan perjalanan",
@@ -676,4 +991,4 @@ if __name__ == "__main__":
     if _di_streamlit():
         app()
     else:
-        cli()
+        cli(live="--live" in sys.argv[1:])
