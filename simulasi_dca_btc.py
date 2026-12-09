@@ -205,13 +205,22 @@ def _btc_coingecko():
 
 
 def _btc_binance():
-    j = _ambil_json("https://api.binance.com/api/v3/klines"
-                    f"?symbol=BTCUSDT&interval=1d&limit={JENDELA_BTC_HARI}")
-    return [(c[0] / 1000, float(c[4])) for c in j]
+    """BTCUSDT harian (USDT ~ 1 USD). Penutupan candle terakhir = harga transaksi terbaru.
+    Host kedua adalah mirror data pasar publik Binance, untuk jaringan yang memblokir
+    api.binance.com."""
+    for host in ("https://api.binance.com", "https://data-api.binance.vision"):
+        try:
+            j = _ambil_json(f"{host}/api/v3/klines"
+                            f"?symbol=BTCUSDT&interval=1d&limit={JENDELA_BTC_HARI}")
+            return [(c[0] / 1000, float(c[4])) for c in j]
+        except Exception:
+            continue
+    raise ConnectionError("Binance tidak terjangkau")
 
 
-SUMBER_BTC = (("Kraken", _btc_kraken), ("CoinGecko", _btc_coingecko),
-              ("Binance", _btc_binance))
+# Binance dicoba lebih dulu; dua lainnya hanya cadangan bila Binance gagal.
+SUMBER_BTC = (("Binance", _btc_binance), ("Kraken", _btc_kraken),
+              ("CoinGecko", _btc_coingecko))
 
 
 # --- Kurs USD/IDR.

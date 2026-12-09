@@ -25,7 +25,7 @@ Saat aplikasi dibuka, data pasar diambil otomatis dan mengisi slider berikut. Se
 | Parameter | Diisi dari | Sumber (urutan coba) |
 |---|---|---|
 | Kurs awal | kurs USD/IDR terbaru | open.er-api.com, Frankfurter (BCE) |
-| Volatilitas BTC | volatilitas realisasi 365 hari terakhir | Kraken, CoinGecko, Binance |
+| Volatilitas BTC | volatilitas realisasi 365 hari terakhir | Binance (cadangan: Kraken, CoinGecko) |
 | Pelemahan rupiah | rata-rata 10 tahun terakhir | Frankfurter (BCE) |
 | Volatilitas kurs | volatilitas realisasi 10 tahun terakhir | Frankfurter (BCE) |
 
