@@ -17,6 +17,9 @@ Cara pakai
   3. Tabel di terminal  : python simulasi_dca_btc.py          (cukup numpy + pandas)
                           python simulasi_dca_btc.py --live   (pakai data real-time)
 
+Halaman kedua di aplikasi, "Puncak bull run 2028-2029", memperkirakan ATH siklus
+berikutnya dari menyusutnya puncak antar-siklus (bukan dari harga hari ini).
+
 Data real-time (harga BTC, kurs USD/IDR, volatilitas, pelemahan rupiah) diambil
 dari API publik tanpa kunci. Di aplikasi, simulasi baru berjalan setelah tombol
 "Jalankan simulasi" ditekan. Kalau internet atau API gagal, angka bawaan di kelas
@@ -154,6 +157,8 @@ class DataPasar:
     vol_kurs: float | None = None            # volatilitas tahunan kurs (realisasi)
     sumber_btc: str = ""
     sumber_kurs: str = ""
+    ath_usd: float | None = None             # harga tertinggi BTC yang terlihat di data (intraday)
+    sumber_ath: str = ""
     catatan: tuple = ()                      # pesan untuk pengguna bila ada yang gagal
 
 
@@ -189,13 +194,17 @@ def statistik_seri(seri) -> tuple[float | None, float | None]:
 
 # --- Harga BTC: tiap sumber mengembalikan [(detik_epoch, harga_usd), ...] harian.
 #     Titik terakhir = harga sekarang.
-def _btc_kraken():
+def _kraken_candle():
+    """Candle harian XBTUSD (maksimum 720 hari): [waktu, buka, tinggi, rendah, tutup, ...]."""
     j = _ambil_json("https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440")
     if j.get("error"):
         raise ValueError(j["error"])
     hasil = j["result"]
-    kunci = next(k for k in hasil if k != "last")
-    return [(float(c[0]), float(c[4])) for c in hasil[kunci]]
+    return hasil[next(k for k in hasil if k != "last")]
+
+
+def _btc_kraken():
+    return [(float(c[0]), float(c[4])) for c in _kraken_candle()]
 
 
 def _btc_coingecko():
@@ -204,23 +213,40 @@ def _btc_coingecko():
     return [(ms / 1000, float(h)) for ms, h in j["prices"]]
 
 
-def _btc_binance():
-    """BTCUSDT harian (USDT ~ 1 USD). Penutupan candle terakhir = harga transaksi terbaru.
+def _binance_candle(limit: int):
+    """BTCUSDT harian (USDT ~ 1 USD): [waktu_ms, buka, tinggi, rendah, tutup, ...].
     Host kedua adalah mirror data pasar publik Binance, untuk jaringan yang memblokir
     api.binance.com."""
     for host in ("https://api.binance.com", "https://data-api.binance.vision"):
         try:
-            j = _ambil_json(f"{host}/api/v3/klines"
-                            f"?symbol=BTCUSDT&interval=1d&limit={JENDELA_BTC_HARI}")
-            return [(c[0] / 1000, float(c[4])) for c in j]
+            return _ambil_json(f"{host}/api/v3/klines"
+                               f"?symbol=BTCUSDT&interval=1d&limit={limit}")
         except Exception:
             continue
     raise ConnectionError("Binance tidak terjangkau")
 
 
+def _btc_binance():
+    """Penutupan candle terakhir = harga transaksi terbaru."""
+    return [(c[0] / 1000, float(c[4])) for c in _binance_candle(JENDELA_BTC_HARI)]
+
+
 # Binance dicoba lebih dulu; dua lainnya hanya cadangan bila Binance gagal.
 SUMBER_BTC = (("Binance", _btc_binance), ("Kraken", _btc_kraken),
               ("CoinGecko", _btc_coingecko))
+
+
+# --- Harga tertinggi (ATH) yang terlihat di data. Binance menyimpan sampai 1000 hari,
+#     Kraken 720 hari; keduanya cukup untuk menangkap puncak siklus 2025 dan sesudahnya.
+def _ath_binance():
+    return max(float(c[2]) for c in _binance_candle(1000))
+
+
+def _ath_kraken():
+    return max(float(c[2]) for c in _kraken_candle())
+
+
+SUMBER_ATH = (("Binance", _ath_binance), ("Kraken", _ath_kraken))
 
 
 # --- Kurs USD/IDR.
@@ -276,13 +302,15 @@ def _coba(sumber):
 def ambil_data_pasar() -> DataPasar:
     """Ambil harga BTC, kurs, dan statistik historisnya. Tidak pernah melempar galat:
     yang gagal diambil dibiarkan None dan dicatat di `catatan`."""
-    with ThreadPoolExecutor(max_workers=3) as ex:
+    with ThreadPoolExecutor(max_workers=4) as ex:
         f_btc = ex.submit(_coba, SUMBER_BTC)
+        f_ath = ex.submit(_coba, SUMBER_ATH)
         f_kurs = ex.submit(_coba, SUMBER_KURS)
         f_riw = ex.submit(_coba, (("Frankfurter (BCE)", _riwayat_kurs),))
         n_btc, seri_btc, g_btc = f_btc.result()
         n_kurs, kurs, g_kurs = f_kurs.result()
         n_riw, seri_kurs, g_riw = f_riw.result()
+        n_ath, ath, _ = f_ath.result()
 
     catatan = []
     d = {"waktu": datetime.now(timezone.utc)}
@@ -301,6 +329,9 @@ def ambil_data_pasar() -> DataPasar:
             catatan.append("Data harga BTC terlalu sedikit untuk menghitung volatilitas.")
     else:
         catatan.append(f"Harga BTC gagal diambil: {g_btc}. Volatilitas BTC memakai angka bawaan.")
+
+    if ath is not None:                            # gagal = tanpa catatan; halaman siklus
+        d["ath_usd"], d["sumber_ath"] = ath, n_ath  # memakai angka bawaannya
 
     if kurs is None and seri_kurs:                 # kurs terbaru gagal, pakai titik terakhir riwayat
         kurs, n_kurs = _wajar(sorted(seri_kurs)[-1][1]), n_riw
@@ -538,6 +569,120 @@ def cagr_efektif_permanen(p: Parameter, cagr: float) -> float:
 
 
 # =============================================================================
+#  PUNCAK BULL RUN (ATH) 2028-2029
+# =============================================================================
+# Puncak tiap siklus (USD, harga tertinggi, perkiraan; cek ulang bila perlu) dan
+# berapa bulan setelah halving puncak itu terjadi.
+PUNCAK_SIKLUS = (
+    ("2011", 32.0, None),
+    ("2013", 1_150.0, 12),
+    ("2017", 19_783.0, 17),
+    ("2021", 69_000.0, 18),
+    ("2025", 126_000.0, 18),
+)
+ATH_BAWAAN = PUNCAK_SIKLUS[-1][1]
+BULAN_PUNCAK = [m for _, _, m in PUNCAK_SIKLUS if m]
+AMBANG_ATH = (150_000, 200_000, 250_000, 300_000, 400_000, 500_000)
+
+
+@dataclass(frozen=True)
+class ParameterSiklus:
+    ath_lama: float = ATH_BAWAAN         # puncak siklus terakhir (USD)
+    laju_pelemahan: float | None = None  # None = rata-rata historis; 1 = tidak melemah
+    sigma_struktur: float = 0.30         # sebaran di luar tren (log); 0,30 ~ +-35%
+    halving_tahun: int = 2028
+    halving_bulan: int = 4               # halving berikutnya: perkiraan April 2028
+    jumlah_undian: int = 200_000
+    seed: int = 20282029
+
+
+def deret_puncak(ath_lama: float) -> np.ndarray:
+    """Puncak tiap siklus; siklus terakhir diganti ATH yang dimasukkan."""
+    puncak = np.array([p for _, p, _ in PUNCAK_SIKLUS], dtype=float)
+    puncak[-1] = ath_lama
+    return puncak
+
+
+def faktor_pelemahan(ath_lama: float) -> tuple[np.ndarray, np.ndarray]:
+    """(ln kelipatan puncak antar-siklus, faktor pelemahan antar-kelipatan).
+
+    Kelipatan 2013->2017->2021->2025 menyusut: 17x, 3,5x, 1,8x. Faktor pelemahan
+    adalah rasio ln-kelipatan siklus ini terhadap siklus sebelumnya (~0,57)."""
+    rl = np.diff(np.log(deret_puncak(ath_lama)))
+    return rl, rl[1:] / rl[:-1]
+
+
+def periksa_siklus(ps: ParameterSiklus) -> list[str]:
+    m = []
+    if ps.ath_lama <= PUNCAK_SIKLUS[-2][1]:
+        m.append(f"ATH sebelumnya harus lebih besar dari puncak siklus 2021 "
+                 f"(US$ {_id(f'{PUNCAK_SIKLUS[-2][1]:,.0f}')}).")
+    if ps.laju_pelemahan is not None and not 0 < ps.laju_pelemahan <= 2:
+        m.append("Laju pelemahan harus antara 0 dan 2.")
+    if ps.sigma_struktur < 0:
+        m.append("Sebaran struktur tidak boleh negatif.")
+    if not 1 <= ps.halving_bulan <= 12:
+        m.append("Bulan halving harus 1 sampai 12.")
+    if ps.jumlah_undian < 1_000:
+        m.append("Jumlah undian minimal 1.000.")
+    return m
+
+
+def simulasi_puncak_siklus(ps: ParameterSiklus) -> dict:
+    """Monte Carlo puncak siklus berikutnya.
+
+    ln(puncak baru / ATH lama) = ln(puncak 2025 / puncak 2021) x faktor pelemahan + galat
+      - faktor pelemahan ~ Normal(laju, sebaran historis), dibatasi 0,1 sampai 1,2
+      - galat ~ Normal(0, sigma_struktur)   (hal yang tidak ditangkap tren)
+    ATH = maks(puncak siklus, ATH lama): kalau siklus gagal tembus, ATH tidak turun.
+    Waktu puncak = bulan setelah halving (12, 17, 18, 18 dari sejarah) +- 2 bulan.
+    """
+    masalah = periksa_siklus(ps)
+    if masalah:
+        raise ValueError(" ".join(masalah))
+    rl, d = faktor_pelemahan(ps.ath_lama)
+    d_rata, d_sd = float(d.mean()), float(d.std(ddof=1))
+    laju = d_rata if ps.laju_pelemahan is None else ps.laju_pelemahan
+
+    rng = np.random.default_rng(ps.seed)
+    n = ps.jumlah_undian
+    z = rng.standard_normal(n)
+    galat = rng.normal(0, ps.sigma_struktur, n)
+    bulan = np.clip(rng.choice(BULAN_PUNCAK, n) + np.round(rng.normal(0, 2, n)),
+                    9, 24).astype(int)
+
+    def hasil_untuk(l: float):
+        faktor = np.clip(l + d_sd * z, 0.1, 1.2)
+        puncak = ps.ath_lama * np.exp(rl[-1] * faktor + galat)
+        return puncak, np.maximum(puncak, ps.ath_lama)
+
+    puncak, ath = hasil_untuk(laju)
+    batas = np.percentile(ath, 99.5)
+    cacah, tepi = np.histogram(ath[ath <= batas], bins=60)
+    waktu = np.bincount(bulan, minlength=25)[9:25] / n
+
+    sensitivitas = []
+    for l in sorted({0.2, 0.4, round(laju, 2), 0.8, 1.0}):
+        a = hasil_untuk(l)[1]
+        sensitivitas.append((l, *np.percentile(a, (5, 50, 95))))
+
+    return {
+        "laju": laju, "d_hist": d, "d_rata": d_rata, "d_sd": d_sd, "rl": rl,
+        "q_ath": np.percentile(ath, PERSENTIL),
+        "q_puncak": np.percentile(puncak, PERSENTIL),
+        "p_tembus": float((puncak > ps.ath_lama).mean()),
+        "ambang": {k: float((puncak > k).mean()) for k in AMBANG_ATH},
+        "hist": (cacah / n, tepi),
+        "waktu": waktu,                                   # bulan setelah halving 9..24
+        "bulan_median": int(np.median(bulan)),
+        "p_tahun": {t: float((divmod(ps.halving_bulan - 1 + bulan, 12)[0]
+                              + ps.halving_tahun == t).mean())
+                    for t in range(ps.halving_tahun, ps.halving_tahun + 4)},
+        "sensitivitas": sensitivitas,
+    }
+
+
+# =============================================================================
 #  MODE TERMINAL:  python simulasi_dca_btc.py
 # =============================================================================
 def cli(p: Parameter = Parameter(), live: bool = False) -> None:
@@ -586,12 +731,178 @@ def cli(p: Parameter = Parameter(), live: bool = False) -> None:
 # =============================================================================
 #  MODE APLIKASI:  streamlit run simulasi_dca_btc.py
 # =============================================================================
+HAL_DCA = "Simulasi DCA"
+HAL_SIKLUS = "Puncak bull run 2028-2029"
+
+
+def _tampil(fig, tinggi: int = 400) -> None:
+    import streamlit as st
+    fig.update_layout(height=tinggi, separators=",.",
+                      margin=dict(l=10, r=10, t=30, b=10),
+                      legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+                      hoverlabel=dict(namelength=-1))
+    try:
+        st.plotly_chart(fig, use_container_width=True)
+    except Exception:
+        st.plotly_chart(fig, width="stretch")
+
+
+def usd_rb(x: float) -> str:
+    return _id(f"{x / 1000:,.0f}") + " rb"
+
+
+def halaman_puncak_siklus(dp: DataPasar) -> None:
+    """Halaman kedua: Monte Carlo puncak (ATH) bull run 2028-2029."""
+    import plotly.graph_objects as go
+    import streamlit as st
+
+    st.subheader("Puncak (ATH) bull run 2028-2029")
+    st.caption("Seberapa tinggi puncak siklus berikutnya, dihitung dari menyusutnya puncak antar-siklus. "
+               "Bukan ramalan: hasilnya hanya konsekuensi asumsi di bawah, dan datanya baru empat "
+               "siklus. Parameter di sidebar untuk simulasi DCA dan tidak memengaruhi halaman ini.")
+
+    c = st.columns(3)
+    ath_lama = c[0].number_input(
+        "ATH sebelumnya (US$)", min_value=1_000, max_value=10_000_000, step=1_000, key="c_ath",
+        help="Puncak siklus terakhir. Terisi dari harga tertinggi di data Binance/Kraken, "
+             f"tidak kurang dari US$ {_id(f'{ATH_BAWAAN:,.0f}')}.")
+    laju = c[1].slider(
+        "Laju pelemahan siklus", 0.1, 1.5, step=0.01, key="c_laju",
+        help="Seberapa cepat kelipatan puncak menyusut dari siklus ke siklus. "
+             "Rata-rata historis sekitar 0,57. 1,0 = tidak menyusut; di bawah 0,57 = menyusut lebih cepat.")
+    sigma = c[2].slider(
+        "Sebaran di luar tren", 0.05, 0.80, step=0.05, key="c_sigma",
+        help="Ketidakpastian yang tidak ditangkap tren (skala log). 0,30 kira-kira berarti "
+             "puncak bisa meleset sekitar 35% ke atas atau ke bawah.")
+    if dp.sumber_ath:
+        st.caption(f"ATH sebelumnya terisi dari data {dp.sumber_ath}: harga tertinggi "
+                   f"US$ {_id(f'{dp.ath_usd:,.0f}')}.")
+    else:
+        st.caption(f"Data ATH real-time tidak tersedia; memakai angka bawaan "
+                   f"US$ {_id(f'{ATH_BAWAAN:,.0f}')}. Cek dan ubah bila perlu.")
+
+    ps = ParameterSiklus(ath_lama=float(ath_lama), laju_pelemahan=float(laju),
+                         sigma_struktur=float(sigma))
+    masalah = periksa_siklus(ps)
+    if masalah:
+        for m in masalah:
+            st.error(m)
+        return
+
+    @st.cache_data(max_entries=16, show_spinner=False)
+    def hitung(param: ParameterSiklus) -> dict:
+        return simulasi_puncak_siklus(param)
+
+    h = hitung(ps)
+    q = h["q_ath"]
+    halving = date(ps.halving_tahun, ps.halving_bulan, 1)
+    puncak_median = nama_bulan(h["bulan_median"], halving)
+
+    m = st.columns(4)
+    m[0].metric("Median ATH", usd(round(q[2], -3)))
+    m[1].metric("Rentang 90% (P5 - P95)", f"{usd_rb(q[0])} - {usd_rb(q[4])}")
+    m[2].metric("Peluang tembus ATH lama", persen(h["p_tembus"], 0),
+                help="Peluang puncak siklus ini lebih tinggi dari ATH sebelumnya. "
+                     "Kalau tidak, ATH tetap yang lama.")
+    m[3].metric("Median waktu puncak", puncak_median,
+                help=f"{h['bulan_median']} bulan setelah halving "
+                     f"{nama_bulan(0, halving)}. Sejarah: 12, 17, 18, dan 18 bulan.")
+    if dp.kurs is not None:
+        st.caption(f"Median ATH dalam rupiah dengan kurs sekarang (Rp {_id(f'{dp.kurs:,.0f}')}): "
+                   f"{rupiah(q[2] * dp.kurs)} per BTC. Kurs saat itu pasti berbeda.")
+
+    kiri, kanan = st.columns(2)
+    with kiri:
+        st.subheader("Sebaran ATH")
+        frak, tepi = h["hist"]
+        tengah = (tepi[:-1] + tepi[1:]) / 2 / 1000
+        fig = go.Figure()
+        fig.add_bar(x=tengah, y=frak * 100, marker_color=WARNA["permanen"], opacity=0.75,
+                    name="Simulasi", hovertemplate="US$ %{x:,.0f} rb: %{y:.2f}%<extra></extra>")
+        fig.add_vline(x=ps.ath_lama / 1000, line_dash="dash", line_color="#898781",
+                      annotation_text="ATH lama", annotation_position="top left")
+        fig.add_vline(x=q[2] / 1000, line_color="#0c447c",
+                      annotation_text="median", annotation_position="top right")
+        fig.update_layout(xaxis_title="ATH (ribu US$)", yaxis_title="% simulasi",
+                          xaxis_tickformat=",.0f", showlegend=False, bargap=0.02)
+        _tampil(fig)
+        st.caption(f"Batang tinggi di ATH lama ({persen(1 - h['p_tembus'], 0)} simulasi) adalah siklus yang "
+                   "gagal menembus puncak sebelumnya, sehingga ATH-nya tetap yang lama.")
+    with kanan:
+        st.subheader("Kapan puncaknya")
+        bulan = list(range(9, 25))
+        fig = go.Figure()
+        fig.add_bar(x=[nama_bulan(k, halving) for k in bulan], y=h["waktu"] * 100,
+                    marker_color=WARNA["dasar"], name="Simulasi",
+                    hovertemplate="%{x}: %{y:.1f}%<extra></extra>")
+        fig.update_layout(yaxis_title="% simulasi", showlegend=False)
+        fig.update_xaxes(tickangle=-45)
+        _tampil(fig)
+        st.caption("Peluang puncak per tahun: " + ", ".join(
+            f"{t} {persen(v, 0)}" for t, v in h["p_tahun"].items() if v >= 0.005) + ".")
+
+    kiri, kanan = st.columns(2)
+    with kiri:
+        st.subheader("Peluang melewati")
+        st.dataframe(pd.DataFrame({
+            "ATH lebih dari (US$)": [_id(f"{k:,.0f}") for k in h["ambang"]],
+            "Peluang": [persen(v) for v in h["ambang"].values()]}), hide_index=True)
+    with kanan:
+        st.subheader("Kalau laju pelemahan berbeda")
+        st.dataframe(pd.DataFrame({
+            "Laju": [_id(f"{l:.2f}") + (" (dipakai)" if abs(l - round(h["laju"], 2)) < 1e-9 else "")
+                     for l, *_ in h["sensitivitas"]],
+            "P5": [usd_rb(a) for _, a, _, _ in h["sensitivitas"]],
+            "Median": [usd_rb(b) for _, _, b, _ in h["sensitivitas"]],
+            "P95": [usd_rb(c_) for _, _, _, c_ in h["sensitivitas"]]}), hide_index=True)
+
+    if dp.btc_usd is not None:
+        st.subheader("Dari harga sekarang")
+        n_bulan = (ps.halving_tahun * 12 + ps.halving_bulan - 1 + h["bulan_median"]
+                   - (date.today().year * 12 + date.today().month - 1))
+        baris = []
+        for nama, v in (("P5", q[0]), ("Median", q[2]), ("P95", q[4])):
+            kali = v / dp.btc_usd
+            cagr = kali ** (12 / n_bulan) - 1 if n_bulan > 0 else None
+            baris.append({"": nama, "ATH (US$)": _id(f"{v:,.0f}"),
+                          "Kelipatan dari harga sekarang": _id(f"{kali:.2f}") + "x",
+                          f"Setara per tahun sampai {puncak_median}":
+                              persen(cagr) if cagr is not None else "-"})
+        st.dataframe(pd.DataFrame(baris), hide_index=True)
+        st.caption(f"Harga BTC sekarang US$ {_id(f'{dp.btc_usd:,.0f}')} ({dp.sumber_btc}).")
+
+    with st.expander("Data historis dan asumsi"):
+        puncak = deret_puncak(ps.ath_lama)
+        d_hist = h["d_hist"]
+        st.dataframe(pd.DataFrame({
+            "Siklus": [nama for nama, _, _ in PUNCAK_SIKLUS],
+            "Puncak (US$)": [_id(f"{v:,.0f}") for v in puncak],
+            "Kelipatan dari puncak sebelumnya": ["-"] + [_id(f"{v:.1f}") + "x"
+                                                         for v in np.exp(h["rl"])],
+            "Faktor pelemahan": ["-", "-"] + [_id(f"{v:.2f}") for v in d_hist],
+            "Bulan setelah halving": [m if m else "-" for _, _, m in PUNCAK_SIKLUS]}),
+            hide_index=True)
+        st.markdown("\n".join([
+            "- **Model:** ln(puncak baru / ATH lama) = ln(puncak 2025 / puncak 2021) x faktor "
+            "pelemahan + galat. Faktor pelemahan diundi dari sebaran historisnya, galat dari "
+            "sebaran di luar tren. ATH tidak turun walau siklus gagal tembus.",
+            "- **Hanya empat siklus.** Rentang di atas lebih sempit daripada ketidakpastian "
+            "sebenarnya. Geser laju pelemahan untuk melihat seberapa sensitif hasilnya.",
+            "- **Angka puncak lama adalah perkiraan** dan halving berikutnya diperkirakan "
+            "April 2028. Pola siklus yang berulang empat kali belum tentu terulang lagi.",
+            "- **Tidak dimodelkan:** ETF, likuiditas global, regulasi, dan makroekonomi.",
+            "- Ini alat hitung, bukan saran investasi.",
+        ]))
+
+
 def app() -> None:
     import plotly.graph_objects as go
     import streamlit as st
 
     st.set_page_config(page_title="Simulasi DCA Bitcoin", layout="wide")
     st.title("Simulasi DCA Bitcoin")
+    halaman = st.radio("Halaman", (HAL_DCA, HAL_SIKLUS), horizontal=True,
+                       label_visibility="collapsed", key="halaman")
     d = Parameter()
     sb = st.sidebar
 
@@ -609,6 +920,8 @@ def app() -> None:
         st.session_state.update(
             vol=int(round(q.volatilitas_btc * 100)), k0=int(q.kurs_awal),
             kp=round(q.pelemahan_rupiah * 100, 1), kv=round(q.volatilitas_kurs * 100, 1))
+        if dp.ath_usd is not None:                  # halaman siklus: ATH lama dari data
+            st.session_state["c_ath"] = int(max(ATH_BAWAAN, round(dp.ath_usd)))
 
     sb.header("Data real-time")
     segarkan = sb.button("Perbarui data real-time",
@@ -626,6 +939,12 @@ def app() -> None:
                          ("kp", round(d.pelemahan_rupiah * 100, 1)),
                          ("kv", round(d.volatilitas_kurs * 100, 1))):
         st.session_state.setdefault(kunci, nilai)   # angka bawaan bila data gagal diambil
+    # Isian halaman siklus. Slider yang tidak digambar pada satu putaran dilupakan
+    # Streamlit; menugaskan ulang nilainya menjaga isiannya saat pindah halaman.
+    for kunci, nilai in (("c_ath", int(ATH_BAWAAN)),
+                         ("c_laju", round(float(faktor_pelemahan(ATH_BAWAAN)[1].mean()), 2)),
+                         ("c_sigma", ParameterSiklus().sigma_struktur)):
+        st.session_state[kunci] = st.session_state.get(kunci, nilai)
 
     if dp.kurs is None and dp.btc_usd is None:
         sb.error("Data real-time tidak terjangkau. Memakai angka bawaan.")
@@ -636,7 +955,7 @@ def app() -> None:
     for c in dp.catatan:
         sb.warning(c)
 
-    sb.header("Parameter")
+    sb.header("Parameter DCA")
 
     with sb.expander("Setoran", expanded=True):
         setoran = st.number_input("Setoran per bulan (Rp)", min_value=100_000,
@@ -688,6 +1007,10 @@ def app() -> None:
         seed = st.number_input("Seed acak", min_value=0, max_value=2**31 - 1,
                                value=d.seed, step=1,
                                help="Ganti angka ini untuk melihat undian acak yang lain.")
+
+    if halaman == HAL_SIKLUS:
+        halaman_puncak_siklus(dp)
+        st.stop()
 
     try:
         cagr = tuple(sorted({round(float(x.strip()) / 100, 6)
@@ -763,15 +1086,7 @@ def app() -> None:
     r = h["ringkasan"]
     awal = date.today().year
 
-    def tampil(fig, tinggi: int = 400) -> None:
-        fig.update_layout(height=tinggi, separators=",.",
-                          margin=dict(l=10, r=10, t=30, b=10),
-                          legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
-                          hoverlabel=dict(namelength=-1))
-        try:
-            st.plotly_chart(fig, use_container_width=True)
-        except Exception:
-            st.plotly_chart(fig, width="stretch")
+    tampil = _tampil
 
     # --- Ringkasan -----------------------------------------------------------
     jadwal = h["jadwal_jackpot"]

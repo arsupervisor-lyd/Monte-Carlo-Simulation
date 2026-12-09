@@ -6,6 +6,7 @@ Simulasi Monte Carlo untuk menabung rupiah tetap setiap bulan ke Bitcoin, lengka
 - jackpot berkala (bull run), versi permanen atau diikuti crash
 - pelemahan rupiah terhadap USD yang ikut acak
 - inflasi untuk nilai riil
+- **puncak bull run 2028-2029**: simulasi Monte Carlo ATH siklus berikutnya, di halaman kedua aplikasi
 - **data real-time**: harga BTC, kurs USD/IDR, volatilitas, dan pelemahan rupiah diambil langsung dari API publik (tanpa kunci)
 
 ## Menjalankan
@@ -18,6 +19,21 @@ python simulasi_dca_btc.py            # tabel hasil di terminal
 
 Angka default ada di kelas `Parameter` di bagian atas `simulasi_dca_btc.py`.
 
+## Puncak bull run 2028-2029
+
+Pilih halaman **Puncak bull run 2028-2029** di bagian atas aplikasi. Halaman ini menjawab: seberapa tinggi ATH siklus berikutnya, dan kapan?
+
+Kelipatan puncak tiap siklus terhadap puncak sebelumnya menyusut (2017: 17x, 2021: 3,5x, 2025: 1,8x). Model meneruskan pola itu dengan 200.000 undian:
+
+- `ln(puncak baru / ATH lama) = ln(puncak 2025 / puncak 2021) x faktor pelemahan + galat`
+- faktor pelemahan diundi dari sebaran historisnya (rata-rata sekitar 0,57), galat dari sebaran di luar tren
+- ATH tidak turun: kalau siklus gagal menembus puncak lama, ATH tetap yang lama
+- waktu puncak = 12-18 bulan setelah halving April 2028, dari sejarah
+
+Keluarannya: median dan rentang ATH, peluang melewati US$ 150 rb sampai 500 rb, sebaran waktu puncak, sensitivitas terhadap laju pelemahan, dan kelipatan dari harga BTC sekarang. ATH lama terisi otomatis dari harga tertinggi di data Binance (1000 hari) atau Kraken (720 hari).
+
+Data historisnya hanya empat siklus, jadi rentangnya lebih sempit daripada ketidakpastian sebenarnya. Angka puncak lama di `PUNCAK_SIKLUS` adalah perkiraan; cek ulang bila perlu. Ini bukan ramalan.
+
 ## Data real-time
 
 Saat aplikasi dibuka, data pasar diambil otomatis dan mengisi slider berikut. Semuanya masih bisa kamu ubah.
@@ -28,6 +44,7 @@ Saat aplikasi dibuka, data pasar diambil otomatis dan mengisi slider berikut. Se
 | Volatilitas BTC | volatilitas realisasi 365 hari terakhir | Binance (cadangan: Kraken, CoinGecko) |
 | Pelemahan rupiah | rata-rata 10 tahun terakhir | Frankfurter (BCE) |
 | Volatilitas kurs | volatilitas realisasi 10 tahun terakhir | Frankfurter (BCE) |
+| ATH sebelumnya (halaman puncak) | harga tertinggi di data | Binance (1000 hari), cadangan Kraken (720 hari) |
 
 Harga BTC terkini ikut ditampilkan di bagian atas, termasuk berapa BTC yang setara dengan setoran bulananmu.
 
