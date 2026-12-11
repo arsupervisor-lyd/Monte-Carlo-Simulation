@@ -32,6 +32,14 @@ Kelipatan puncak tiap siklus terhadap puncak sebelumnya menyusut (2017: 17x, 202
 
 Keluarannya: median dan rentang ATH, peluang melewati US$ 150 rb sampai 500 rb, sebaran waktu puncak, sensitivitas terhadap laju pelemahan, dan kelipatan dari harga BTC sekarang. ATH lama terisi otomatis dari harga tertinggi di data Binance (1000 hari) atau Kraken (720 hari).
 
+### Kalau kamu menabung sampai puncak
+
+Di bagian bawah halaman yang sama: berapa nilai tabunganmu (rupiah) tepat di puncak siklus? Isi **berapa bulan sudah menyetor** dan **harga BTC sekarang** (terisi otomatis dari Binance); setoran per bulan, kurs, pelemahan rupiah, volatilitas, dan inflasi diambil dari sidebar.
+
+Tiap jalur mengundi ATH dan bulan puncak, lalu harga BTC bergerak dari harga sekarang ke ATH (jembatan Brownian dengan volatilitas dari sidebar, tidak melewati ATH). Setoran dibeli di awal tiap bulan dari bulan ini sampai bulan puncak. Setoran yang sudah berjalan dianggap dibeli di harga dan kurs sekarang. Keluarannya: total disetor, nilai median dan rentang 90%, kelipatan setoran, BTC terkumpul, nilai riil, dan versi "naik tajam di akhir".
+
+Ini nilai tepat di titik puncak; menjual sesudahnya bisa jauh lebih rendah.
+
 Data historisnya hanya empat siklus, jadi rentangnya lebih sempit daripada ketidakpastian sebenarnya. Angka puncak lama di `PUNCAK_SIKLUS` adalah perkiraan; cek ulang bila perlu. Ini bukan ramalan.
 
 ## Data real-time

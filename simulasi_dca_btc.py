@@ -628,6 +628,25 @@ def periksa_siklus(ps: ParameterSiklus) -> list[str]:
     return m
 
 
+def _undian_siklus(ps: ParameterSiklus):
+    """Undian bersama: (ln-kelipatan historis, faktor historis, z, galat, bulan puncak)."""
+    rl, d = faktor_pelemahan(ps.ath_lama)
+    rng = np.random.default_rng(ps.seed)
+    n = ps.jumlah_undian
+    z = rng.standard_normal(n)
+    galat = rng.normal(0, ps.sigma_struktur, n)
+    bulan = np.clip(rng.choice(BULAN_PUNCAK, n) + np.round(rng.normal(0, 2, n)),
+                    9, 24).astype(int)
+    return rl, d, z, galat, bulan
+
+
+def _puncak_dari(ps: ParameterSiklus, rl, d_sd: float, z, galat, laju: float):
+    """(puncak siklus mentah, ATH) untuk laju pelemahan tertentu."""
+    faktor = np.clip(laju + d_sd * z, 0.1, 1.2)
+    puncak = ps.ath_lama * np.exp(rl[-1] * faktor + galat)
+    return puncak, np.maximum(puncak, ps.ath_lama)
+
+
 def simulasi_puncak_siklus(ps: ParameterSiklus) -> dict:
     """Monte Carlo puncak siklus berikutnya.
 
@@ -640,21 +659,13 @@ def simulasi_puncak_siklus(ps: ParameterSiklus) -> dict:
     masalah = periksa_siklus(ps)
     if masalah:
         raise ValueError(" ".join(masalah))
-    rl, d = faktor_pelemahan(ps.ath_lama)
+    rl, d, z, galat, bulan = _undian_siklus(ps)
+    n = ps.jumlah_undian
     d_rata, d_sd = float(d.mean()), float(d.std(ddof=1))
     laju = d_rata if ps.laju_pelemahan is None else ps.laju_pelemahan
 
-    rng = np.random.default_rng(ps.seed)
-    n = ps.jumlah_undian
-    z = rng.standard_normal(n)
-    galat = rng.normal(0, ps.sigma_struktur, n)
-    bulan = np.clip(rng.choice(BULAN_PUNCAK, n) + np.round(rng.normal(0, 2, n)),
-                    9, 24).astype(int)
-
     def hasil_untuk(l: float):
-        faktor = np.clip(l + d_sd * z, 0.1, 1.2)
-        puncak = ps.ath_lama * np.exp(rl[-1] * faktor + galat)
-        return puncak, np.maximum(puncak, ps.ath_lama)
+        return _puncak_dari(ps, rl, d_sd, z, galat, l)
 
     puncak, ath = hasil_untuk(laju)
     batas = np.percentile(ath, 99.5)
@@ -679,6 +690,107 @@ def simulasi_puncak_siklus(ps: ParameterSiklus) -> dict:
                               + ps.halving_tahun == t).mean())
                     for t in range(ps.halving_tahun, ps.halving_tahun + 4)},
         "sensitivitas": sensitivitas,
+    }
+
+
+@dataclass(frozen=True)
+class ParameterTabungan:
+    """Menabung rutin dari sekarang sampai bulan puncak siklus."""
+    setoran_bulanan: float = 2_500_000
+    bulan_lalu: int = 3                  # setoran yang sudah berjalan (dianggap dibeli di harga sekarang)
+    harga_btc_usd: float = 80_000        # harga BTC sekarang
+    kurs_awal: float = 18_250
+    pelemahan_rupiah: float = 0.036
+    volatilitas_btc: float = 0.45
+    volatilitas_kurs: float = 0.105
+    inflasi: float = 0.07
+    jumlah_jalur: int = 50_000           # bagian dari undian siklus; hemat memori
+    seed: int = 20291
+
+
+def periksa_tabungan(pt: ParameterTabungan, ps: ParameterSiklus) -> list[str]:
+    m = []
+    if pt.setoran_bulanan <= 0:
+        m.append("Setoran per bulan harus lebih dari 0.")
+    if not 0 <= pt.bulan_lalu <= 120:
+        m.append("Setoran yang sudah berjalan harus 0 sampai 120 bulan.")
+    if pt.harga_btc_usd <= 0 or pt.kurs_awal <= 0:
+        m.append("Harga BTC dan kurs harus lebih dari 0.")
+    elif pt.harga_btc_usd >= ps.ath_lama:
+        m.append("Harga BTC sekarang sudah di atas ATH sebelumnya. Naikkan ATH sebelumnya "
+                 "ke harga tertinggi terbaru.")
+    if min(pt.volatilitas_btc, pt.volatilitas_kurs) < 0:
+        m.append("Volatilitas tidak boleh negatif.")
+    if pt.pelemahan_rupiah <= -1 or pt.inflasi <= -1:
+        m.append("Pelemahan rupiah dan inflasi harus lebih besar dari -100%.")
+    if pt.jumlah_jalur < 100:
+        m.append("Jumlah jalur minimal 100.")
+    return m
+
+
+def simulasi_tabungan_ke_ath(ps: ParameterSiklus, pt: ParameterTabungan,
+                             hari_ini: date | None = None) -> dict:
+    """Nilai tabungan (rupiah) tepat di puncak siklus.
+
+    Tiap jalur mengundi ATH dan bulan puncak (undian yang sama dengan
+    `simulasi_puncak_siklus`), lalu harga BTC bergerak dari harga sekarang ke ATH
+    lewat jembatan Brownian: ln harga = interpolasi ln harga sekarang -> ln ATH
+    + gerak acak yang kembali ke nol di bulan puncak. Harga dibatasi tidak melewati ATH.
+    Setoran dibeli di awal tiap bulan dari bulan ini sampai bulan puncak, ditambah
+    `bulan_lalu` setoran yang dianggap dibeli di harga dan kurs sekarang.
+    `bentuk` 1,0 = naik merata; 2,0 = baru naik tajam di akhir.
+    """
+    masalah = periksa_siklus(ps) + periksa_tabungan(pt, ps)
+    if masalah:
+        raise ValueError(" ".join(masalah))
+    hari_ini = hari_ini or date.today()
+    ke_halving = (ps.halving_tahun * 12 + ps.halving_bulan - 1
+                  - (hari_ini.year * 12 + hari_ini.month - 1))
+
+    rl, d, z, galat, bulan = _undian_siklus(ps)
+    laju = float(d.mean()) if ps.laju_pelemahan is None else ps.laju_pelemahan
+    m = min(pt.jumlah_jalur, ps.jumlah_undian)
+    z, galat, bulan = z[:m], galat[:m], bulan[:m]
+    ath = _puncak_dari(ps, rl, float(d.std(ddof=1)), z, galat, laju)[1]
+    T = np.maximum(ke_halving + bulan, 1)             # bulan dari sekarang sampai puncak
+    tmax = int(T.max())
+
+    rng = np.random.default_rng(pt.seed)
+    t = np.arange(tmax + 1)
+    W = np.hstack([np.zeros((m, 1)), np.cumsum(rng.standard_normal((m, tmax)), axis=1)])
+    jembatan = (W - (t / T[:, None]) * W[np.arange(m), T][:, None]) \
+        * pt.volatilitas_btc / np.sqrt(12)
+    kurs = pt.kurs_awal * np.exp(np.hstack([np.zeros((m, 1)), np.cumsum(
+        np.log1p(pt.pelemahan_rupiah) / 12
+        + pt.volatilitas_kurs / np.sqrt(12) * rng.standard_normal((m, tmax)), axis=1)]))
+    setor_ke = t[None, :] <= T[:, None]               # bulan 0..T
+    kurs_puncak = kurs[np.arange(m), T]
+    total_setor = pt.setoran_bulanan * (pt.bulan_lalu + T + 1)
+    lalu = pt.bulan_lalu * pt.setoran_bulanan / (pt.harga_btc_usd * pt.kurs_awal)
+
+    def nilai_untuk(bentuk: float):
+        frak = np.clip(t[None, :] / T[:, None], 0, 1) ** bentuk
+        harga = np.exp(np.log(pt.harga_btc_usd)
+                       + (np.log(ath)[:, None] - np.log(pt.harga_btc_usd)) * frak + jembatan)
+        harga = np.minimum(harga, ath[:, None])
+        btc = np.where(setor_ke, pt.setoran_bulanan / (harga * kurs), 0).sum(axis=1) + lalu
+        return btc, btc * ath * kurs_puncak
+
+    btc, nilai = nilai_untuk(1.0)
+    nilai_akhir = nilai_untuk(2.0)[1]
+    riil = nilai / (1 + pt.inflasi) ** (T / 12)
+    return {
+        "q_nilai": np.percentile(nilai, PERSENTIL),
+        "median_rally_akhir": float(np.median(nilai_akhir)),
+        "median_riil": float(np.median(riil)),
+        "btc_median": float(np.median(btc)),
+        "total_setor": float(np.median(total_setor)),
+        "n_setoran": int(np.median(pt.bulan_lalu + T + 1)),
+        "bulan_ke_puncak": int(np.median(T)),
+        "kali_median": float(np.median(nilai / total_setor)),
+        "p_rugi": float((nilai < total_setor).mean()),
+        "kurs_puncak": float(np.median(kurs_puncak)),
+        "ath_median": float(np.median(ath)),
     }
 
 
@@ -751,15 +863,18 @@ def usd_rb(x: float) -> str:
     return _id(f"{x / 1000:,.0f}") + " rb"
 
 
-def halaman_puncak_siklus(dp: DataPasar) -> None:
-    """Halaman kedua: Monte Carlo puncak (ATH) bull run 2028-2029."""
+def halaman_puncak_siklus(dp: DataPasar, dasar: Parameter) -> None:
+    """Halaman kedua: Monte Carlo puncak (ATH) bull run 2028-2029.
+
+    `dasar` = parameter DCA dari sidebar (setoran, kurs, volatilitas, inflasi)."""
     import plotly.graph_objects as go
     import streamlit as st
 
     st.subheader("Puncak (ATH) bull run 2028-2029")
     st.caption("Seberapa tinggi puncak siklus berikutnya, dihitung dari menyusutnya puncak antar-siklus. "
                "Bukan ramalan: hasilnya hanya konsekuensi asumsi di bawah, dan datanya baru empat "
-               "siklus. Parameter di sidebar untuk simulasi DCA dan tidak memengaruhi halaman ini.")
+               "siklus. Parameter di sidebar untuk simulasi DCA; di halaman ini hanya bagian "
+               "\"Kalau kamu menabung\" yang memakainya (setoran, kurs, volatilitas, inflasi).")
 
     c = st.columns(3)
     ath_lama = c[0].number_input(
@@ -856,20 +971,70 @@ def halaman_puncak_siklus(dp: DataPasar) -> None:
             "Median": [usd_rb(b) for _, _, b, _ in h["sensitivitas"]],
             "P95": [usd_rb(c_) for _, _, _, c_ in h["sensitivitas"]]}), hide_index=True)
 
-    if dp.btc_usd is not None:
+    harga_ref = float(st.session_state["c_harga"])   # isian di bagian "menabung" di bawah
+    if harga_ref < ps.ath_lama:
         st.subheader("Dari harga sekarang")
         n_bulan = (ps.halving_tahun * 12 + ps.halving_bulan - 1 + h["bulan_median"]
                    - (date.today().year * 12 + date.today().month - 1))
         baris = []
         for nama, v in (("P5", q[0]), ("Median", q[2]), ("P95", q[4])):
-            kali = v / dp.btc_usd
+            kali = v / harga_ref
             cagr = kali ** (12 / n_bulan) - 1 if n_bulan > 0 else None
             baris.append({"": nama, "ATH (US$)": _id(f"{v:,.0f}"),
                           "Kelipatan dari harga sekarang": _id(f"{kali:.2f}") + "x",
                           f"Setara per tahun sampai {puncak_median}":
                               persen(cagr) if cagr is not None else "-"})
         st.dataframe(pd.DataFrame(baris), hide_index=True)
-        st.caption(f"Harga BTC sekarang US$ {_id(f'{dp.btc_usd:,.0f}')} ({dp.sumber_btc}).")
+        asal = f" ({dp.sumber_btc})" if dp.btc_usd == harga_ref and dp.sumber_btc else ""
+        st.caption(f"Harga BTC sekarang US$ {_id(f'{harga_ref:,.0f}')}{asal}, "
+                   "sesuai isian di bagian \"Kalau kamu menabung\" di bawah.")
+
+    st.subheader("Kalau kamu menabung sampai puncak")
+    c2 = st.columns(2)
+    bulan_lalu = c2[0].number_input(
+        "Sudah menyetor berapa bulan", min_value=0, max_value=120, step=1, key="c_bulan_lalu",
+        help="Setoran yang sudah berjalan. Dianggap dibeli di harga dan kurs sekarang.")
+    harga = c2[1].number_input(
+        "Harga BTC sekarang (US$)", min_value=1_000, max_value=10_000_000, step=1_000,
+        key="c_harga",
+        help="Terisi dari harga real-time. Ubah kalau mau mencoba harga lain.")
+    if dp.btc_usd is None:
+        st.caption("Harga BTC real-time tidak tersedia, jadi angka di atas hanya contoh. "
+                   "Isi harga yang sebenarnya.")
+    pt = ParameterTabungan(
+        setoran_bulanan=dasar.setoran_bulanan, bulan_lalu=int(bulan_lalu),
+        harga_btc_usd=float(harga), kurs_awal=dasar.kurs_awal,
+        pelemahan_rupiah=dasar.pelemahan_rupiah, volatilitas_btc=dasar.volatilitas_btc,
+        volatilitas_kurs=dasar.volatilitas_kurs, inflasi=dasar.inflasi)
+    masalah_tab = periksa_tabungan(pt, ps)
+    if masalah_tab:
+        for m_ in masalah_tab:
+            st.error(m_)
+    else:
+        @st.cache_data(max_entries=16, show_spinner="Menghitung tabungan...")
+        def hitung_tabungan(a: ParameterSiklus, b: ParameterTabungan, hari: date) -> dict:
+            return simulasi_tabungan_ke_ath(a, b, hari)
+
+        tb = hitung_tabungan(ps, pt, date.today())
+        qn = tb["q_nilai"]
+        m = st.columns(4)
+        m[0].metric("Total disetor", rupiah(tb["total_setor"]),
+                    help=f"{tb['n_setoran']} setoran x {rupiah(pt.setoran_bulanan)}, "
+                         f"{pt.bulan_lalu} sudah berjalan dan sisanya sampai bulan puncak.")
+        m[1].metric("Nilai di puncak (median)", rupiah(qn[2]))
+        m[2].metric("Rentang 90% (P5 - P95)", f"{rupiah(qn[0])} - {rupiah(qn[4])}")
+        m[3].metric("Kelipatan setoran", _id(f"{tb['kali_median']:.1f}") + "x")
+        btc_txt = _id(format(tb["btc_median"], ".4f"))
+        st.caption(
+            f"{tb['n_setoran']} setoran sampai {puncak_median} ({tb['bulan_ke_puncak']} bulan lagi), "
+            f"terkumpul sekitar {btc_txt} BTC. "
+            f"Nilai riil dengan daya beli hari ini (inflasi {persen(pt.inflasi, 0)}): "
+            f"{rupiah(tb['median_riil'])}. "
+            f"Kalau harga baru naik tajam di akhir: median {rupiah(tb['median_rally_akhir'])}. "
+            f"Peluang nilainya di bawah total setoran: {persen(tb['p_rugi'])}.")
+        st.caption("Ini nilai tepat di titik puncak; menjual beberapa bulan sesudahnya bisa jauh "
+                   "lebih rendah. Puncaknya diundi tanpa memandang harga sekarang, padahal "
+                   "kalau harga sekarang rendah, puncaknya pun bisa lebih rendah.")
 
     with st.expander("Data historis dan asumsi"):
         puncak = deret_puncak(ps.ath_lama)
@@ -880,7 +1045,7 @@ def halaman_puncak_siklus(dp: DataPasar) -> None:
             "Kelipatan dari puncak sebelumnya": ["-"] + [_id(f"{v:.1f}") + "x"
                                                          for v in np.exp(h["rl"])],
             "Faktor pelemahan": ["-", "-"] + [_id(f"{v:.2f}") for v in d_hist],
-            "Bulan setelah halving": [m if m else "-" for _, _, m in PUNCAK_SIKLUS]}),
+            "Bulan setelah halving": [str(m) if m else "-" for _, _, m in PUNCAK_SIKLUS]}),
             hide_index=True)
         st.markdown("\n".join([
             "- **Model:** ln(puncak baru / ATH lama) = ln(puncak 2025 / puncak 2021) x faktor "
@@ -922,6 +1087,8 @@ def app() -> None:
             kp=round(q.pelemahan_rupiah * 100, 1), kv=round(q.volatilitas_kurs * 100, 1))
         if dp.ath_usd is not None:                  # halaman siklus: ATH lama dari data
             st.session_state["c_ath"] = int(max(ATH_BAWAAN, round(dp.ath_usd)))
+        if dp.btc_usd is not None:                  # dan harga BTC sekarang
+            st.session_state["c_harga"] = int(round(dp.btc_usd))
 
     sb.header("Data real-time")
     segarkan = sb.button("Perbarui data real-time",
@@ -943,7 +1110,9 @@ def app() -> None:
     # Streamlit; menugaskan ulang nilainya menjaga isiannya saat pindah halaman.
     for kunci, nilai in (("c_ath", int(ATH_BAWAAN)),
                          ("c_laju", round(float(faktor_pelemahan(ATH_BAWAAN)[1].mean()), 2)),
-                         ("c_sigma", ParameterSiklus().sigma_struktur)):
+                         ("c_sigma", ParameterSiklus().sigma_struktur),
+                         ("c_bulan_lalu", ParameterTabungan().bulan_lalu),
+                         ("c_harga", int(ParameterTabungan().harga_btc_usd))):
         st.session_state[kunci] = st.session_state.get(kunci, nilai)
 
     if dp.kurs is None and dp.btc_usd is None:
@@ -1009,7 +1178,10 @@ def app() -> None:
                                help="Ganti angka ini untuk melihat undian acak yang lain.")
 
     if halaman == HAL_SIKLUS:
-        halaman_puncak_siklus(dp)
+        halaman_puncak_siklus(dp, replace(
+            d, setoran_bulanan=float(setoran), kurs_awal=float(k0),
+            pelemahan_rupiah=kp / 100, volatilitas_btc=vol / 100,
+            volatilitas_kurs=kv / 100, inflasi=inf / 100))
         st.stop()
 
     try:
