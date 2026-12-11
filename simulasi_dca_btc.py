@@ -986,8 +986,10 @@ def halaman_puncak_siklus(dp: DataPasar, dasar: Parameter) -> None:
                               persen(cagr) if cagr is not None else "-"})
         st.dataframe(pd.DataFrame(baris), hide_index=True)
         asal = f" ({dp.sumber_btc})" if dp.btc_usd == harga_ref and dp.sumber_btc else ""
+        contoh = (" Harga ini hanya contoh karena data real-time tidak tersedia; "
+                  "isi harga sebenarnya." if dp.btc_usd is None else "")
         st.caption(f"Harga BTC sekarang US$ {_id(f'{harga_ref:,.0f}')}{asal}, "
-                   "sesuai isian di bagian \"Kalau kamu menabung\" di bawah.")
+                   f"sesuai isian di bagian \"Kalau kamu menabung\" di bawah.{contoh}")
 
     st.subheader("Kalau kamu menabung sampai puncak")
     c2 = st.columns(2)
