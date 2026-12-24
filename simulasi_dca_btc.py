@@ -95,6 +95,13 @@ WARNA = {
     "permanen":   "#eb6834",
     "setoran":    "#5f5e5a",
 }
+# Warna yang nyaris tak terlihat di latar gelap punya pengganti khusus tema gelap.
+WARNA_SETORAN_GELAP = "#c3c1b9"
+WARNA_MEDIAN = "#0c447c"
+WARNA_MEDIAN_GELAP = "#85b8f8"
+# Keterangan kecil: opasitas bawaan Streamlit (60%) terlalu pudar di tema terang.
+# Memakai opasitas, bukan warna, supaya tetap benar saat tema diganti.
+OPASITAS_KETERANGAN = 0.68
 PERSENTIL = (5, 25, 50, 75, 95)
 NAMA_BULAN = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
               "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
@@ -735,6 +742,16 @@ HAL_DCA = "Simulasi DCA"
 HAL_SIKLUS = "Puncak bull run 2028-2029"
 
 
+def _gaya_batang(skenario: str) -> dict:
+    """Batang abu-abu diarsir: bagi buta warna merah-hijau, abu-abu dan hijau
+    hampir sama, jadi warna saja tidak cukup untuk membedakannya."""
+    gaya = {"color": WARNA[skenario]}
+    if skenario == "tanpa_kurs":
+        gaya["pattern"] = {"shape": "/", "fillmode": "overlay", "fgcolor": "#ffffff",
+                           "size": 6, "solidity": 0.25}
+    return gaya
+
+
 def _tampil(fig, tinggi: int = 400) -> None:
     import streamlit as st
     fig.update_layout(height=tinggi, separators=",.",
@@ -747,6 +764,11 @@ def _tampil(fig, tinggi: int = 400) -> None:
         st.plotly_chart(fig, width="stretch")
 
 
+def _tema_gelap() -> bool:
+    import streamlit as st
+    return st.context.theme.type == "dark"
+
+
 def usd_rb(x: float) -> str:
     return _id(f"{x / 1000:,.0f}") + " rb"
 
@@ -755,6 +777,8 @@ def halaman_puncak_siklus(dp: DataPasar) -> None:
     """Halaman kedua: Monte Carlo puncak (ATH) bull run 2028-2029."""
     import plotly.graph_objects as go
     import streamlit as st
+
+    warna_median = WARNA_MEDIAN_GELAP if _tema_gelap() else WARNA_MEDIAN
 
     st.subheader("Puncak (ATH) bull run 2028-2029")
     st.caption("Seberapa tinggi puncak siklus berikutnya, dihitung dari menyusutnya puncak antar-siklus. "
@@ -821,7 +845,7 @@ def halaman_puncak_siklus(dp: DataPasar) -> None:
                     name="Simulasi", hovertemplate="US$ %{x:,.0f} rb: %{y:.2f}%<extra></extra>")
         fig.add_vline(x=ps.ath_lama / 1000, line_dash="dash", line_color="#898781",
                       annotation_text="ATH lama", annotation_position="top left")
-        fig.add_vline(x=q[2] / 1000, line_color="#0c447c",
+        fig.add_vline(x=q[2] / 1000, line_color=warna_median,
                       annotation_text="median", annotation_position="top right")
         fig.update_layout(xaxis_title="ATH (ribu US$)", yaxis_title="% simulasi",
                           xaxis_tickformat=",.0f", showlegend=False, bargap=0.02)
@@ -900,6 +924,11 @@ def app() -> None:
     import streamlit as st
 
     st.set_page_config(page_title="Simulasi DCA Bitcoin", layout="wide")
+    gelap = _tema_gelap()
+    warna_median = WARNA_MEDIAN_GELAP if gelap else WARNA_MEDIAN
+    warna_setoran = WARNA_SETORAN_GELAP if gelap else WARNA["setoran"]
+    st.html('<style>[data-testid="stCaptionContainer"]'
+            f'{{opacity:{OPASITAS_KETERANGAN}}}</style>')
     st.title("Simulasi DCA Bitcoin")
     halaman = st.radio("Halaman", (HAL_DCA, HAL_SIKLUS), horizontal=True,
                        label_visibility="collapsed", key="halaman")
@@ -1121,7 +1150,7 @@ def app() -> None:
         x = [f"CAGR {label_cagr(g)}" for g in p.cagr_list]
         for sk, nama in SKENARIO.items():
             dd = r[r.skenario == sk]
-            fig.add_bar(x=x, y=dd["median"] / 1e6, name=nama, marker_color=WARNA[sk],
+            fig.add_bar(x=x, y=dd["median"] / 1e6, name=nama, marker=_gaya_batang(sk),
                         customdata=[rupiah(v) for v in dd["median"]],
                         hovertemplate="%{x}: %{customdata}<extra>%{fullData.name}</extra>")
         fig.add_hline(y=h["setor_riil"] / 1e6, line_dash="dash", line_color="#898781",
@@ -1150,8 +1179,8 @@ def app() -> None:
                                 for a, b in zip(sub.p25, sub.p75)],
                     hovertemplate="%{y}<br>P25-P75: %{customdata}<extra></extra>")
         fig.add_scatter(y=nama, x=L(sub["median"]), mode="markers", name="Median",
-                        marker=dict(symbol="line-ns-open", size=22, color="#0c447c",
-                                    line=dict(width=3, color="#0c447c")),
+                        marker=dict(symbol="line-ns-open", size=22, color=warna_median,
+                                    line=dict(width=3, color=warna_median)),
                         customdata=[rupiah(v) for v in sub["median"]],
                         hovertemplate="%{y}<br>Median: %{customdata}<extra></extra>")
         fig.add_vline(x=L(h["setor_riil"]), line_dash="dash", line_color="#898781",
@@ -1175,7 +1204,7 @@ def app() -> None:
         for sk, nama in SKENARIO.items():
             dd = r[r.skenario == sk]
             fig.add_bar(x=x, y=dd["peluang_kalah_inflasi"] * 100, name=nama,
-                        marker_color=WARNA[sk],
+                        marker=_gaya_batang(sk),
                         customdata=[persen(v) for v in dd["peluang_kalah_inflasi"]],
                         hovertemplate="%{x}: %{customdata}<extra>%{fullData.name}</extra>")
         fig.update_layout(barmode="group", yaxis_title="% jalur",
@@ -1225,10 +1254,11 @@ def app() -> None:
         for sk in ("permanen", "siklus", "dasar", "tanpa_kurs"):
             fig.add_scatter(x=bulan / 12, y=h["corong"][(g_pilih, sk)][2] / 1e6,
                             mode="lines", name=SKENARIO[sk],
-                            line=dict(color=WARNA[sk], width=2),
+                            line=dict(color=WARNA[sk], width=2,
+                                      dash="dot" if sk == "tanpa_kurs" else "solid"),
                             hovertemplate="%{y:,.0f} jt<extra>%{fullData.name}</extra>")
         fig.add_scatter(x=bulan / 12, y=setor_kum / 1e6, mode="lines", name="Total disetor",
-                        line=dict(color=WARNA["setoran"], width=1.5, dash="dash"),
+                        line=dict(color=warna_setoran, width=1.5, dash="dash"),
                         hovertemplate="%{y:,.0f} jt<extra>Total disetor</extra>")
         fig.update_layout(hovermode="x unified", xaxis_title="tahun ke-",
                           yaxis_title="juta Rp", yaxis_tickformat=",.0f")
@@ -1257,7 +1287,7 @@ def app() -> None:
                                       "90%: %{customdata[0]:,.0f} - %{customdata[1]:,.0f} jt"
                                       "<extra></extra>")
         fig.add_scatter(x=t, y=setor_kum / 1e6, mode="lines", name="Total disetor",
-                        line=dict(color=WARNA["setoran"], width=1.5, dash="dash"),
+                        line=dict(color=warna_setoran, width=1.5, dash="dash"),
                         hoverinfo="skip")
         fig.update_layout(hovermode="x unified", xaxis_title="tahun ke-",
                           yaxis_title="juta Rp (skala log)", yaxis_type="log")
